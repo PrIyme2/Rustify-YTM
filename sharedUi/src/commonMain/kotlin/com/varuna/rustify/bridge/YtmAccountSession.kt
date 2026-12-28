@@ -82,6 +82,7 @@ object YtmAccountSession {
         try {
             account = CoreRequests.ytmSignIn(cookie)
             platform?.prefs()?.putString(COOKIE, cookie)
+            YtMusicRepository.invalidateHomeCache()
             scope.launch { refresh() }
             return true
         } catch (e: CancellationException) {
@@ -108,6 +109,7 @@ object YtmAccountSession {
         readAt = 0
         withContext(Dispatchers.IO) { cacheFile()?.writeTextAtomically("{}") }
         runCatching { CoreRequests.ytmSignOut() }
+        YtMusicRepository.invalidateHomeCache(clear = true)
         LibraryChanges.notifyChanged()
     }
 
@@ -132,7 +134,10 @@ object YtmAccountSession {
             readAt = currentTimeMillis()
             keep()
             // Sync recent YTM listening history (including autoplay plays) into Listening Metrics.
-            scope.launch(Dispatchers.IO) { runCatching { CoreRequests.ytmSyncHistory() } }
+            scope.launch(Dispatchers.IO) {
+                runCatching { CoreRequests.ytmSyncHistory() }
+                    .onFailure { Log.w(TAG, "history sync failed: ${classifyError(it)}") }
+            }
             LibraryChanges.notifyChanged()
         } catch (e: CancellationException) {
             throw e

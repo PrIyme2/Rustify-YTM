@@ -111,6 +111,12 @@ class YtMusicRepository(private val filesDir: AppFile) {
             @Volatile var homeLoading = false
             @Volatile var loaded = false
         }
+
+        /** Forces the next [ensureHome] to reload (e.g. after YTM account sign-in/sign-out). */
+        fun invalidateHomeCache(clear: Boolean = false) {
+            State.homeFetchedAt = 0L
+            if (clear) State.home.value = null
+        }
     }
 
     fun reloadLibrary() { scope.launch { loadLibrary(); LibraryChanges.notifyChanged() } }

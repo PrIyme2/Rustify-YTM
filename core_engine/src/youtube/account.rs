@@ -321,12 +321,42 @@ pub async fn sync_history<E: Env>() -> Result<crate::metrics::ImportReport, Acco
         .map_err(read_error)?;
     let _ = bounded("music_history more", history.extend_limit(&q, HISTORY_MAX)).await;
     let today_day_ms = E::now_ms().div_euclid(86_400_000) * 86_400_000;
-    let events: Vec<crate::metrics::Event> = history
+    let candidates: Vec<crate::metrics::Event> = history
         .items
         .iter()
         .filter_map(|h| history_item_to_event(h, today_day_ms))
         .collect();
-    crate::metrics::import_events::<E>(&events).await.map_err(AccountError::from)
+    let Some(oldest) = candidates.iter().map(|e| e.started_at).min() else {
+        return Ok(crate::metrics::ImportReport::default());
+    };
+    let existing = crate::metrics::load_since::<E>(oldest).await?;
+    let (deduped, skipped) = dedupe_same_day(candidates, &existing);
+    let mut report = crate::metrics::import_events::<E>(&deduped).await?;
+    report.read += skipped;
+    report.duplicates += skipped;
+    Ok(report)
+}
+
+fn dedupe_same_day(
+    candidates: Vec<crate::metrics::Event>,
+    existing: &[crate::metrics::Event],
+) -> (Vec<crate::metrics::Event>, usize) {
+    let mut seen: std::collections::HashSet<(String, i64)> = existing
+        .iter()
+        .filter(|e| !e.track_id.is_empty())
+        .map(|e| (e.track_id.clone(), e.started_at.div_euclid(86_400_000)))
+        .collect();
+    let mut kept = Vec::new();
+    let mut skipped = 0usize;
+    for event in candidates {
+        let day = event.started_at.div_euclid(86_400_000);
+        if seen.insert((event.track_id.clone(), day)) {
+            kept.push(event);
+        } else {
+            skipped += 1;
+        }
+    }
+    (kept, skipped)
 }
 
 fn history_item_to_event(
@@ -350,6 +380,7 @@ fn history_item_to_event(
         Some(a) => (a.id.clone(), a.name.clone()),
         None => (String::new(), String::new()),
     };
+    let duration_ms = i64::from(t.duration.unwrap_or(0)) * 1000;
     Some(crate::metrics::Event {
         track_id: crate::types::id::TrackId::Ytm(t.id.clone()).to_string(),
         track_name: t.name.clone(),
@@ -358,9 +389,10 @@ fn history_item_to_event(
         album_id,
         album_name,
         image_url: t.cover.last().map(|c| c.url.clone()).unwrap_or_default(),
-        duration_ms: i64::from(t.duration.unwrap_or(0)) * 1000,
+        duration_ms,
         started_at,
-        listened_ms: 0,
+        // Match Spotify's `metrics::recent` convention: credit track duration when known.
+        listened_ms: duration_ms,
         counted: true,
         completed: false,
         source: "ytm".into(),
@@ -554,5 +586,46 @@ mod tests {
         mock::on_url("https://music.youtube.com/", HttpResponse::ok(r#"{"LOGGED_IN":false}"#));
         assert_eq!(sign_in::<MockEnv>(COOKIE).await, Err(AccountError::SignedOut));
         assert!(!is_signed_in());
+    }
+
+    #[test]
+    fn history_item_credits_duration_and_dedupes_same_day() {
+        let item: rustypipe::model::HistoryItem<rustypipe::model::TrackItem> = serde_json::from_value(json!({
+            "item": {
+                "id": "dQw4w9WgXcQ",
+                "name": "Never Gonna Give You Up",
+                "duration": 213,
+                "cover": [],
+                "artists": [{"id": "UC1", "name": "Rick Astley"}],
+                "album": {"id": "MPREb_1", "name": "Whenever You Need Somebody"},
+                "artist_id": null,
+                "view_count": null,
+                "track_type": "track",
+                "track_nr": null,
+                "by_va": false
+            },
+            "playback_date": "2025-05-10",
+            "playback_date_txt": "May 2025"
+        }))
+        .expect("valid HistoryItem json");
+        let ev = history_item_to_event(&item, 0).expect("valid track should map");
+        assert_eq!(ev.track_id, "ytm:dQw4w9WgXcQ");
+        assert_eq!(ev.duration_ms, 213_000);
+        assert_eq!(ev.listened_ms, 213_000);
+        assert_eq!(ev.artist_names, vec!["Rick Astley"]);
+        assert_eq!(ev.artist_ids, vec!["UC1"]);
+        assert_eq!(ev.album_id, "MPREb_1");
+        assert_eq!(ev.source, "ytm");
+        assert_eq!(ev.origin.as_deref(), Some(crate::metrics::ORIGIN_YTM_HISTORY));
+
+        // Already played in Rustify later the same day -> must not double-count.
+        let mut played_in_app = ev.clone();
+        played_in_app.started_at += 14 * 3_600_000;
+        played_in_app.origin = None;
+        let mut next_day = ev.clone();
+        next_day.started_at += 86_400_000;
+        let (kept, skipped) = dedupe_same_day(vec![ev, next_day.clone()], &[played_in_app]);
+        assert_eq!((kept.len(), skipped), (1, 1));
+        assert_eq!(kept[0].started_at, next_day.started_at);
     }
 }
