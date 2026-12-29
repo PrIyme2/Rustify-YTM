@@ -69,7 +69,10 @@ private val Accent get() = AccentColor
  * open and for whoever prefers it. The screens not moved yet say so, with a way back. [onLanguage]
  * is the window's: it puts the interface in the language Settings picked.
  */
-class DesktopAppShell(private val onLanguage: (String) -> Unit = {}) : AppShell {
+class DesktopAppShell(
+    private val onLanguage: (String) -> Unit = {},
+    private val onQuit: () -> Unit = {},
+) : AppShell {
     @Composable
     override fun SignIn(onLogin: (String) -> Unit, onCancel: () -> Unit) {
         val helper = remember { LoginHelper.locate() }
@@ -172,14 +175,31 @@ class DesktopAppShell(private val onLanguage: (String) -> Unit = {}) : AppShell 
         }
     }
 
+    private fun ytmProfileDir(): File = File(com.varuna.rustify.platform.AppDirs.data, "ytm_webview")
+
     override val ytmSignIn: (@Composable (onCookie: (String) -> Unit, onCancel: () -> Unit) -> Unit)? by lazy {
         LoginHelper.locate()?.let { helper -> { onCookie, onCancel -> YtmWindow(helper, onCookie, onCancel) } }
+    }
+
+    override suspend fun refreshYtmCookie(): String? {
+        val helper = LoginHelper.locate() ?: return null
+        val profile = ytmProfileDir()
+        if (!profile.isDirectory) return null
+        val session = LoginSession(helper, youtubeMusic = true, profileDir = profile, silentRefresh = true)
+        return when (val outcome = session.await()) {
+            is LoginOutcome.SignedIn -> outcome.spDc
+            else -> null
+        }
+    }
+
+    override fun clearYtmLoginProfile() {
+        runCatching { ytmProfileDir().deleteRecursively() }
     }
 
     /** Google's page is open in the helper's window and this one waits for it. */
     @Composable
     private fun YtmWindow(helper: File, onCookie: (String) -> Unit, onCancel: () -> Unit) {
-        val session = remember(helper) { LoginSession(helper, youtubeMusic = true) }
+        val session = remember(helper) { LoginSession(helper, youtubeMusic = true, profileDir = ytmProfileDir()) }
         val signedIn by rememberUpdatedState(onCookie)
         val cancelled by rememberUpdatedState(onCancel)
         var failure by remember { mutableStateOf<String?>(null) }
@@ -208,7 +228,7 @@ class DesktopAppShell(private val onLanguage: (String) -> Unit = {}) : AppShell 
     // The phone's check for an update on launch; the release page instead of an install.
     @Composable
     override fun StartupEffects(host: ShellHost) {
-        DesktopStartupUpdateCheck(host)
+        DesktopStartupUpdateCheck(host, onQuit = onQuit)
         com.varuna.rustify.ui.screens.DriveAutoSync(host.spotifyRepo, host.ytmRepo)
     }
 
@@ -247,7 +267,7 @@ class DesktopAppShell(private val onLanguage: (String) -> Unit = {}) : AppShell 
                 DesktopMcpSection()
             }
             SettingsSlot.ADVANCED -> {
-                DesktopUpdatesSection()
+                DesktopUpdatesSection(onQuit = onQuit)
                 com.varuna.rustify.ui.screens.DiagnosticsSection(onViewLogs = { host.navigate(Screen.LogViewer) })
                 com.varuna.rustify.ui.screens.SpotifyHashInspectorSection()
             }
@@ -274,7 +294,7 @@ class DesktopAppShell(private val onLanguage: (String) -> Unit = {}) : AppShell 
 
     // The phone's refresh button in Settings' top bar: check for an update now.
     @Composable
-    override fun SettingsActions(host: ShellHost) = DesktopUpdateAction()
+    override fun SettingsActions(host: ShellHost) = DesktopUpdateAction(onQuit = onQuit)
 
     override fun applyLanguage(code: String) = onLanguage(code)
 
